@@ -1,0 +1,823 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+基于BERT模型训练NER识别任务
+要求：
+1. 使用 /home/huangzikun/model/google-bert/bert-base-multilingual-cased 模型
+2. 训练10轮
+3. 输出每轮训练进度
+4. 使用基于句子的F1评估
+5. 同时评估严格和宽松的F1指标
+"""
+
+# ----------------------
+# 1. 导入依赖与基础配置
+# ----------------------
+import os
+import json
+import torch
+import tqdm
+import pandas as pd
+from torch.utils.data import DataLoader, Dataset
+from transformers import (
+    BertTokenizerFast,
+    BertForTokenClassification,
+    get_linear_schedule_with_warmup
+)
+from torch.optim import AdamW  # 使用PyTorch原生AdamW
+from seqeval.metrics import f1_score, classification_report  # 实体级严格评估
+
+# ----------------------
+# 2. 配置参数（根据需求调整）
+# ----------------------
+NER_MODEL_NAME = "/home/huangzikun/model/NeuML/pubmedbert-base-embeddings"  # 用户指定的PubMedBERT模型路径
+TRAIN_DATA_PATH = "/home/huangzikun/projects/NER-2025/dataset/used/train/ner_data_span.csv"  # 训练数据路径
+VAL_DATA_PATH = "/home/huangzikun/projects/NER-2025/dataset/used/val/ner_data_span.csv"  # 验证数据路径
+TEST_DATA_PATH = "/home/huangzikun/projects/NER-2025/dataset/used/test/ner_data_span.csv"  # 测试数据路径
+OUTPUT_DIR = "/home/huangzikun/projects/NER-2025/pubmedbert_model_output/"  # 输出目录配置
+TRAIN_DOC_MAPPING = "/home/huangzikun/projects/NER-2025/dataset/used/train/doc_text_mapping.jsonl"  # 训练文档文本映射
+VAL_DOC_MAPPING = "/home/huangzikun/projects/NER-2025/dataset/used/val/doc_text_mapping.jsonl"  # 验证文档文本映射
+TEST_DOC_MAPPING = "/home/huangzikun/projects/NER-2025/dataset/used/test/doc_text_mapping.jsonl"  # 测试文档文本映射
+NER_MAX_LEN = 256  # 文本最大长度
+NER_BATCH_SIZE = 64  # 批次大小
+NER_EPOCHS = 10  # 训练轮次
+NER_LEARNING_RATE = 2e-5  # 学习率
+LABEL_COL = "type"  # 数据集标签字段名（实际数据中为'type'列）
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")  # 设备（GPU优先）
+
+# 创建输出目录
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+print(f"使用设备: {DEVICE}")
+print(f"使用模型: {NER_MODEL_NAME}")
+print(f"训练数据: {TRAIN_DATA_PATH}")
+print(f"验证数据: {VAL_DATA_PATH}")
+print(f"测试数据: {TEST_DATA_PATH}")
+print(f"输出目录: {OUTPUT_DIR}")
+
+# ----------------------
+# 3. 定义辅助函数加载文档文本映射
+# ----------------------
+def load_doc_text_mapping(file_path):
+    """
+    加载文档ID到完整文本的映射
+    
+    Args:
+        file_path: 文档文本映射文件路径
+    
+    Returns:
+        dict: 文档ID到完整文本的映射字典
+    """
+    doc_text_mapping = {}
+    if os.path.exists(file_path):
+        with open(file_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                try:
+                    data = json.loads(line)
+                    doc_text_mapping[data['doc_id']] = data['text']
+                except json.JSONDecodeError:
+                    continue
+        print(f"已加载 {len(doc_text_mapping)} 个文档的完整文本映射")
+    else:
+        print(f"警告: 文档文本映射文件 {file_path} 不存在")
+    return doc_text_mapping
+
+
+# ----------------------
+# 4. 定义SpanNERDataset类
+# ----------------------
+class SpanNERDataset(Dataset):
+    """基于span的NER任务数据集（适配start/end/full_text字段）"""
+    def __init__(self, df, tokenizer, max_len=256, label_col="label", doc_text_mapping=None):
+        self.df = df
+        self.tokenizer = tokenizer
+        self.max_len = max_len
+        self.label_col = label_col
+        self.doc_text_mapping = doc_text_mapping or {}
+
+        # 构建标签映射（0为非实体标签'O'，其他为实体标签）
+        all_labels = df[label_col].unique().tolist()
+        self.tag2id = {tag: i+1 for i, tag in enumerate(sorted(all_labels))}  # 实体标签从1开始
+        self.tag2id["O"] = 0  # 非实体标签固定为0
+        self.id2tag = {i: tag for tag, i in self.tag2id.items()}  # 反向映射
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]        
+        # 从数据集提取核心字段
+        doc_id = str(row["doc_id"])
+        entity_label = row[self.label_col]  # 实体标签（type列）
+        entity_no = row["entity_id"]  # 实体编号
+        start = row["start_pos"]  # 实体在文档中的起始位置
+        end = row["end_pos"]  # 实体在文档中的结束位置
+        entity_text = row["text"]  # 实体文本
+
+        # 优先使用context_text字段（如果存在）
+        if hasattr(row, 'context_text') and pd.notna(row['context_text']):
+            full_text = row['context_text']
+            # 注意：在预处理阶段已经调整了start和end位置
+        else:
+            # 尝试从文档映射中获取完整文本
+            if doc_id in self.doc_text_mapping:
+                full_text = self.doc_text_mapping[doc_id]
+            else:
+                # 如果没有完整文档文本，则使用实体文本作为回退
+                print(f"警告: 未找到文档 {doc_id} 的完整文本，使用实体文本作为回退")
+                full_text = entity_text
+                start = 0
+                end = len(full_text)
+
+        # 数据有效性检查
+        if not isinstance(full_text, str) or len(full_text) == 0:
+            raise ValueError(f"样本{idx}的full_text为空或非字符串: {full_text}")
+        if start is None or end is None:
+            raise ValueError(f"样本{idx}的start/end为None（file_name: {doc_id}）")
+        if start < 0 or end > len(full_text) or start >= end:
+            # 调整无效的位置
+            print(f"警告: 样本{idx}的span位置无效，进行调整（file_name: {doc_id}）: "
+                 f"start={start}, end={end}, 文本长度={len(full_text)}")
+            start = max(0, min(start, len(full_text)-1))
+            end = max(start+1, min(end, len(full_text)))
+
+        # 分词与Span映射（核心：将字符级span转为token级标签）
+        encoding = self.tokenizer(
+            full_text,
+            max_length=self.max_len,
+            padding="max_length",
+            truncation=True,
+            return_offsets_mapping=True,
+            return_tensors=None
+        )
+
+        # 生成标签序列（初始化所有token为非实体'O'，即0）
+        labels = [0] * self.max_len
+        offset_mapping = encoding["offset_mapping"]
+
+        # 遍历每个token，判断是否在实体span内
+        entity_tag_id = self.tag2id[entity_label]
+        entity_start_tag_id = self.tag2id.get(f"B-{entity_label}", entity_tag_id)  # 尝试获取B-标签，没有则使用原始标签
+        entity_inside_tag_id = self.tag2id.get(f"I-{entity_label}", entity_tag_id)  # 尝试获取I-标签，没有则使用原始标签
+        
+        # 记录实体span内的token位置
+        entity_tokens = []
+        for token_idx, (token_start, token_end) in enumerate(offset_mapping):
+            # 忽略padding token
+            if token_start == 0 and token_end == 0:
+                labels[token_idx] = -100  # PyTorch会自动忽略-100的标签
+                continue
+            
+            # 记录实体span内的token索引
+            if token_start >= start and token_end <= end:
+                entity_tokens.append(token_idx)
+        
+        # 设置实体标签
+        if entity_tokens:
+            # 实体的第一个token使用B-标签（如果有）或原始标签
+            labels[entity_tokens[0]] = entity_start_tag_id
+            # 实体的其他token使用I-标签（如果有）或原始标签
+            for token_idx in entity_tokens[1:]:
+                labels[token_idx] = entity_inside_tag_id
+
+        # 整理返回数据
+        return {
+            "input_ids": torch.tensor(encoding["input_ids"], dtype=torch.long),
+            "attention_mask": torch.tensor(encoding["attention_mask"], dtype=torch.long),
+            "labels": torch.tensor(labels, dtype=torch.long),
+            "start_pos": torch.tensor(start, dtype=torch.long),
+            "end_pos": torch.tensor(end, dtype=torch.long),
+            "file_name": doc_id,
+            "entity_no": entity_no
+        }
+
+# ----------------------
+# 5. 加载数据
+# ----------------------
+def load_data():
+    """加载训练、验证和测试数据"""
+    # 加载CSV数据
+    train_df = pd.read_csv(TRAIN_DATA_PATH)
+    val_df = pd.read_csv(VAL_DATA_PATH)
+    test_df = pd.read_csv(TEST_DATA_PATH)
+    
+    print(f"数据加载完成：训练集{len(train_df)}条，验证集{len(val_df)}条，测试集{len(test_df)}条")
+    
+    # 初始化分词器
+    tokenizer = BertTokenizerFast.from_pretrained(NER_MODEL_NAME)
+    
+    # 加载各个数据集对应的文档文本映射
+    train_doc_mapping = load_doc_text_mapping(TRAIN_DOC_MAPPING)
+    val_doc_mapping = load_doc_text_mapping(VAL_DOC_MAPPING)
+    test_doc_mapping = load_doc_text_mapping(TEST_DOC_MAPPING)
+    
+    # 创建数据集
+    train_dataset = SpanNERDataset(
+        df=train_df,
+        tokenizer=tokenizer,
+        max_len=NER_MAX_LEN,
+        label_col=LABEL_COL,
+        doc_text_mapping=train_doc_mapping
+    )
+    
+    val_dataset = SpanNERDataset(
+        df=val_df,
+        tokenizer=tokenizer,
+        max_len=NER_MAX_LEN,
+        label_col=LABEL_COL,
+        doc_text_mapping=val_doc_mapping
+    )
+    
+    test_dataset = SpanNERDataset(
+        df=test_df,
+        tokenizer=tokenizer,
+        max_len=NER_MAX_LEN,
+        label_col=LABEL_COL,
+        doc_text_mapping=test_doc_mapping
+    )
+    
+    # 构建数据加载器
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=NER_BATCH_SIZE,
+        shuffle=True,
+        num_workers=0,
+        pin_memory=True
+    )
+    
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=NER_BATCH_SIZE,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=True
+    )
+    
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=NER_BATCH_SIZE,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=True
+    )
+    
+    return tokenizer, train_dataset, val_dataset, test_dataset, train_loader, val_loader, test_loader
+
+# ----------------------
+# 5. 初始化模型与优化器
+# ----------------------
+def init_model(train_dataset, train_loader):
+    """初始化模型、优化器和调度器"""
+    # 初始化BERT用于token分类（NER任务）
+    model = BertForTokenClassification.from_pretrained(
+        pretrained_model_name_or_path=NER_MODEL_NAME,
+        num_labels=len(train_dataset.tag2id)
+    ).to(DEVICE)
+    
+    # 优化器
+    optimizer = AdamW(
+        params=model.parameters(),
+        lr=NER_LEARNING_RATE,
+        weight_decay=0.01
+    )
+    
+    # 学习率调度器
+    total_training_steps = len(train_loader) * NER_EPOCHS
+    scheduler = get_linear_schedule_with_warmup(
+        optimizer=optimizer,
+        num_warmup_steps=0,  # 小数据集可设为0
+        num_training_steps=total_training_steps
+    )
+    
+    return model, optimizer, scheduler
+
+# ----------------------
+# 6. 训练函数
+# ----------------------
+def train_ner_epoch(model, loader, optimizer, scheduler, device):
+    """训练一轮模型"""
+    model.train()
+    total_loss = 0.0
+    step = 0
+
+    for batch in tqdm.tqdm(loader, desc="训练轮次"):
+        input_ids = batch["input_ids"].to(device)
+        attention_mask = batch["attention_mask"].to(device)
+        labels = batch["labels"].to(device)
+
+        # 前向传播
+        outputs = model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            labels=labels
+        )
+        loss = outputs.loss  # 不使用梯度累积，无需缩放损失
+        total_loss += loss.item()
+
+        # 反向传播
+        loss.backward()
+        
+        # 梯度裁剪
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        # 参数更新
+        optimizer.step()
+        scheduler.step()
+        # 梯度清零
+        optimizer.zero_grad()
+        
+        step += 1
+
+    # 返回平均训练损失
+    avg_loss = total_loss / len(loader)
+    return avg_loss
+
+# ----------------------
+# 7. 评估辅助函数
+# ----------------------
+def get_span_entities(tag_sequence, id2tag):
+    """从标签序列中提取实体（同时支持BIO格式和单标签格式）"""
+    entities = []
+    current_entity_type = None
+    current_start_idx = None
+    current_entity_length = 0
+
+    for token_idx, tag_id in enumerate(tag_sequence):
+        tag = id2tag[tag_id]
+
+        if tag == "O":
+            # 非实体：若有未结束的实体，先保存
+            if current_entity_type is not None and current_start_idx is not None:
+                entities.append((current_entity_type, current_start_idx, token_idx - 1))
+                current_entity_type = None
+                current_start_idx = None
+                current_entity_length = 0
+        else:
+            # 处理BIO格式标签
+            if tag.startswith("B-"):
+                # 新实体开始
+                # 先保存之前可能未结束的实体
+                if current_entity_type is not None and current_start_idx is not None:
+                    entities.append((current_entity_type, current_start_idx, token_idx - 1))
+                # 开始新实体
+                current_entity_type = tag[2:]  # 去掉"B-"前缀
+                current_start_idx = token_idx
+                current_entity_length = 1
+            elif tag.startswith("I-"):
+                # 实体内部
+                entity_type = tag[2:]  # 去掉"I-"前缀
+                # 如果当前没有活跃实体，或者类型不匹配，视为新实体开始
+                if current_entity_type is None or current_entity_type != entity_type:
+                    # 先保存之前可能未结束的实体
+                    if current_entity_type is not None and current_start_idx is not None:
+                        entities.append((current_entity_type, current_start_idx, token_idx - 1))
+                    # 开始新实体
+                    current_entity_type = entity_type
+                    current_start_idx = token_idx
+                    current_entity_length = 1
+                else:
+                    # 继续当前实体
+                    current_entity_length += 1
+            else:
+                # 处理非BIO格式的标签
+                # 如果当前标签与前一个标签相同且不为O，则视为同一实体的延续
+                if current_entity_type == tag and current_start_idx is not None:
+                    current_entity_length += 1
+                else:
+                    # 先保存之前可能未结束的实体
+                    if current_entity_type is not None and current_start_idx is not None:
+                        entities.append((current_entity_type, current_start_idx, token_idx - 1))
+                    # 开始新实体
+                    current_entity_type = tag
+                    current_start_idx = token_idx
+                    current_entity_length = 1
+
+    # 保存序列末尾的实体
+    if current_entity_type is not None and current_start_idx is not None:
+        entities.append((current_entity_type, current_start_idx, len(tag_sequence) - 1))
+
+    return entities
+
+# ----------------------
+# 8. 严格评估函数
+# ----------------------
+def evaluate_ner_strict(model, loader, dataset, device):
+    """严格评估（实体级匹配：类型+token区间完全一致）"""
+    model.eval()
+    id2tag = dataset.id2tag
+    total_tp = 0
+    total_fp = 0
+    total_fn = 0
+
+    with torch.no_grad():
+        for batch in tqdm.tqdm(loader, desc="严格评估"):
+            input_ids = batch["input_ids"].to(device)
+            attention_mask = batch["attention_mask"].to(device)
+            labels = batch["labels"].to(device)
+
+            # 前向传播
+            outputs = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask
+            )
+            logits = outputs.logits
+            preds = torch.argmax(logits, dim=2)
+
+            # 处理每个样本
+            for pred_seq, label_seq in zip(preds.cpu().numpy(), labels.cpu().numpy()):
+                # 过滤padding标签
+                valid_mask = label_seq != -100
+                filtered_pred = pred_seq[valid_mask]
+                filtered_label = label_seq[valid_mask]
+
+                # 提取真实实体和预测实体
+                true_entities = get_span_entities(filtered_label, id2tag)
+                pred_entities = get_span_entities(filtered_pred, id2tag)
+
+                # 标记已匹配的预测实体
+                matched_pred = [False] * len(pred_entities)
+                matched_count = 0
+
+                # 统计TP和FN
+                for true_type, true_s, true_e in true_entities:
+                    is_matched = False
+                    for i, (pred_type, pred_s, pred_e) in enumerate(pred_entities):
+                        # 严格匹配条件：类型一致 + 区间完全相同
+                        if not matched_pred[i] and true_type == pred_type and true_s == pred_s and true_e == pred_e:
+                            matched_pred[i] = True
+                            is_matched = True
+                            matched_count += 1
+                            break
+                    if not is_matched:
+                        total_fn += 1  # 真实实体未被预测
+
+                # 统计FP
+                total_fp += len(pred_entities) - sum(matched_pred)
+                total_tp += matched_count
+
+    # 计算严格F1
+    precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 0.0
+    recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0.0
+    strict_f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+
+    # 打印严格评估结果
+    print("\n=== 实体级严格评估报告（类型+区间完全匹配）===")
+    print(f"总TP: {total_tp}, 总FP: {total_fp}, 总FN: {total_fn}")
+    print(f"严格Precision: {precision:.4f}")
+    print(f"严格Recall: {recall:.4f}")
+    print(f"严格micro-F1: {strict_f1:.4f}")
+    
+    return strict_f1
+
+# ----------------------
+# 9. 宽松评估函数
+# ----------------------
+def evaluate_ner_lenient(model, loader, dataset, device):
+    """宽松评估（实体级匹配：类型一致+token区间有重叠即算匹配）"""
+    model.eval()
+    id2tag = dataset.id2tag
+    total_tp = 0
+    total_fp = 0
+    total_fn = 0
+
+    with torch.no_grad():
+        for batch in tqdm.tqdm(loader, desc="宽松评估"):
+            input_ids = batch["input_ids"].to(device)
+            attention_mask = batch["attention_mask"].to(device)
+            labels = batch["labels"].to(device)
+
+            # 前向传播
+            outputs = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask
+            )
+            logits = outputs.logits
+            preds = torch.argmax(logits, dim=2)
+
+            # 处理每个样本
+            for pred_seq, label_seq in zip(preds.cpu().numpy(), labels.cpu().numpy()):
+                # 过滤padding标签
+                valid_mask = label_seq != -100
+                filtered_pred = pred_seq[valid_mask]
+                filtered_label = label_seq[valid_mask]
+
+                # 提取真实实体和预测实体
+                true_entities = get_span_entities(filtered_label, id2tag)
+                pred_entities = get_span_entities(filtered_pred, id2tag)
+
+                # 标记已匹配的预测实体
+                matched_pred = [False] * len(pred_entities)
+                matched_count = 0
+
+                # 统计TP和FN
+                for true_type, true_s, true_e in true_entities:
+                    is_matched = False
+                    for i, (pred_type, pred_s, pred_e) in enumerate(pred_entities):
+                        # 匹配条件：类型一致 + 区间有重叠
+                        if not matched_pred[i] and true_type == pred_type:
+                            if not (pred_e < true_s or pred_s > true_e):
+                                matched_pred[i] = True
+                                is_matched = True
+                                matched_count += 1
+                                break
+                    if not is_matched:
+                        total_fn += 1  # 真实实体未被预测
+
+                # 统计FP
+                total_fp += len(pred_entities) - sum(matched_pred)
+                total_tp += matched_count
+
+    # 计算宽松F1
+    precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 0.0
+    recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0.0
+    lenient_f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+
+    # 打印宽松评估结果
+    print("\n=== 宽松评估报告（类型一致+区间重叠即匹配）===")
+    print(f"总TP: {total_tp}, 总FP: {total_fp}, 总FN: {total_fn}")
+    print(f"宽松Precision: {precision:.4f}")
+    print(f"宽松Recall: {recall:.4f}")
+    print(f"宽松micro-F1: {lenient_f1:.4f}")
+    
+    return lenient_f1
+
+# ----------------------
+# 10. 测试函数
+# ----------------------
+def test_model(model, test_loader, test_dataset, device):
+    """在测试集上评估模型性能"""
+    print("\n=== 在测试集上评估模型性能 ===")
+    
+    # 严格F1评估
+    test_strict_f1 = evaluate_ner_strict(
+        model=model,
+        loader=test_loader,
+        dataset=test_dataset,
+        device=device
+    )
+    
+    # 宽松F1评估
+    test_lenient_f1 = evaluate_ner_lenient(
+        model=model,
+        loader=test_loader,
+        dataset=test_dataset,
+        device=device
+    )
+    
+    print(f"\n测试集评估结果:")
+    print(f"实体级严格F1: {test_strict_f1:.4f}")
+    print(f"宽松micro-F1: {test_lenient_f1:.4f}")
+    
+    return test_strict_f1, test_lenient_f1
+
+# ----------------------
+# 11. 预测并保存详细结果
+# ----------------------
+def predict_and_save_results(model, test_loader, test_dataset, tokenizer, device):
+    """在测试集上进行预测并保存详细的预测结果"""
+    model.eval()
+    id2tag = test_dataset.id2tag
+    predictions = []
+    
+    print("\n=== 开始在测试集上进行预测并保存结果 ===")
+    
+    with torch.no_grad():
+        for batch_idx, batch in enumerate(tqdm.tqdm(test_loader, desc="测试集预测")):
+            input_ids = batch["input_ids"].to(device)
+            attention_mask = batch["attention_mask"].to(device)
+            labels = batch["labels"].to(device)
+            file_names = batch["file_name"]
+            entity_nos = batch["entity_no"]
+            start_positions = batch["start_pos"]
+            end_positions = batch["end_pos"]
+
+            # 前向传播
+            outputs = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask
+            )
+            logits = outputs.logits
+            preds = torch.argmax(logits, dim=2)
+
+            # 处理每个样本
+            for i in range(len(preds)):
+                pred_seq = preds[i].cpu().numpy()
+                label_seq = labels[i].cpu().numpy()
+                file_name = file_names[i]
+                entity_no = entity_nos[i]
+                start_pos = start_positions[i].item()
+                end_pos = end_positions[i].item()
+
+                # 过滤padding标签
+                valid_mask = label_seq != -100
+                filtered_pred = pred_seq[valid_mask]
+                filtered_label = label_seq[valid_mask]
+
+                # 提取原始文本（通过input_ids解码）
+                original_text = tokenizer.decode(
+                    input_ids[i][valid_mask],
+                    skip_special_tokens=True
+                )
+
+                # 提取真实实体和预测实体
+                true_entities = get_span_entities(filtered_label, id2tag)
+                pred_entities = get_span_entities(filtered_pred, id2tag)
+
+                # 对于每个样本，保存详细信息
+                # 在span-based NER中，每个样本对应一个实体
+                # 获取真实标签（如果有）
+                true_label = "O"
+                for tag_id in filtered_label:
+                    if tag_id != 0:  # 非O标签
+                        true_label = id2tag[tag_id]
+                        break
+
+                # 获取预测标签
+                pred_label = "O"
+                for tag_id in filtered_pred:
+                    if tag_id != 0:  # 非O标签
+                        pred_label = id2tag[tag_id]
+                        break
+
+                # 保存预测结果
+                result = {
+                    "doc_id": file_name,
+                    "entity_id": entity_no,
+                    "true_label": true_label,
+                    "predicted_label": pred_label,
+                    "start_pos": start_pos,
+                    "end_pos": end_pos,
+                    "text": original_text,
+                    "all_true_entities": true_entities,
+                    "all_predicted_entities": pred_entities,
+                    "is_correct": true_label == pred_label
+                }
+                predictions.append(result)
+    
+    # 保存预测结果到JSON文件
+    predictions_file = os.path.join(OUTPUT_DIR, "test_predictions.json")
+    with open(predictions_file, "w", encoding="utf-8") as f:
+        json.dump(predictions, f, ensure_ascii=False, indent=2)
+    
+    # 保存简洁版本的预测结果到CSV文件，方便人工分析
+    csv_file = os.path.join(OUTPUT_DIR, "test_predictions.csv")
+    # 创建CSV数据
+    csv_data = []
+    for pred in predictions:
+        csv_data.append({
+            "doc_id": pred["doc_id"],
+            "entity_id": pred["entity_id"],
+            "true_label": pred["true_label"],
+            "predicted_label": pred["predicted_label"],
+            "start_pos": pred["start_pos"],
+            "end_pos": pred["end_pos"],
+            "is_correct": pred["is_correct"],
+            "text_preview": pred["text"][:100] + ("..." if len(pred["text"]) > 100 else "")
+        })
+    
+    # 转换为DataFrame并保存
+    df = pd.DataFrame(csv_data)
+    df.to_csv(csv_file, index=False, encoding="utf-8")
+    
+    print(f"\n✅ 预测结果已保存到：")
+    print(f"  - 详细JSON格式: {predictions_file}")
+    print(f"  - 简洁CSV格式: {csv_file}")
+    print(f"  - 共保存 {len(predictions)} 条预测结果")
+    
+    return predictions_file, csv_file
+
+# ----------------------
+# 11. 主函数
+# ----------------------
+if __name__ == "__main__":
+    # 加载数据
+    tokenizer, train_dataset, val_dataset, test_dataset, train_loader, val_loader, test_loader = load_data()
+    print(f"标签映射：{train_dataset.tag2id}")
+    
+    # 初始化模型、优化器和调度器
+    model, optimizer, scheduler = init_model(train_dataset, train_loader)
+    
+    # 初始化最佳指标
+    best_strict_f1 = 0.0
+    best_lenient_f1 = 0.0
+    best_epoch = 0
+    
+    print(f"\n开始训练模型（共{NER_EPOCHS}轮）...")
+    
+    # 训练循环
+    for epoch in range(NER_EPOCHS):
+        print(f"\n=== Epoch {epoch + 1}/{NER_EPOCHS} ===")
+        
+        # 训练一轮
+        train_loss = train_ner_epoch(
+            model=model,
+            loader=train_loader,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            device=DEVICE
+        )
+        print(f"训练损失: {train_loss:.4f}")
+        
+        # 验证（同时计算严格F1和宽松F1）
+        strict_f1 = evaluate_ner_strict(
+            model=model,
+            loader=val_loader,
+            dataset=val_dataset,
+            device=DEVICE
+        )
+        lenient_f1 = evaluate_ner_lenient(
+            model=model,
+            loader=val_loader,
+            dataset=val_dataset,
+            device=DEVICE
+        )
+        
+        # 打印当前轮次结果
+        print(f"\nEpoch {epoch + 1} 关键指标:")
+        print(f"实体级严格F1: {strict_f1:.4f}（最佳: {best_strict_f1:.4f}）")
+        print(f"宽松micro-F1: {lenient_f1:.4f}（最佳: {best_lenient_f1:.4f}）")
+        
+        # 保存最佳模型（基于严格F1）
+        if strict_f1 > best_strict_f1:
+            best_strict_f1 = strict_f1
+            best_epoch = epoch + 1
+            
+            # 保存模型
+            model_save_path = os.path.join(OUTPUT_DIR, "best_strict_span_ner_model.pt")
+            # 单独保存分词器
+            tokenizer.save_pretrained(os.path.join(OUTPUT_DIR, "tokenizer"))
+            torch.save(
+                obj={
+                    "model_state_dict": model.state_dict(),
+                    "tag2id": train_dataset.tag2id,
+                    "id2tag": train_dataset.id2tag,
+                    "max_len": NER_MAX_LEN,
+                    "epoch": epoch + 1,
+                    "strict_f1": strict_f1,
+                    "lenient_f1": lenient_f1
+                },
+                f=model_save_path
+            )
+            print(f"✅ 保存严格F1最优模型到 {model_save_path}（F1: {best_strict_f1:.4f}）")
+        
+        # 也保存宽松F1最优模型
+        if lenient_f1 > best_lenient_f1:
+            best_lenient_f1 = lenient_f1
+            
+            # 保存模型
+            model_save_path = os.path.join(OUTPUT_DIR, "best_lenient_span_ner_model.pt")
+            # 单独保存分词器
+            tokenizer.save_pretrained(os.path.join(OUTPUT_DIR, "tokenizer"))
+            torch.save(
+                obj={
+                    "model_state_dict": model.state_dict(),
+                    "tag2id": train_dataset.tag2id,
+                    "id2tag": train_dataset.id2tag,
+                    "max_len": NER_MAX_LEN,
+                    "epoch": epoch + 1,
+                    "strict_f1": strict_f1,
+                    "lenient_f1": lenient_f1
+                },
+                f=model_save_path
+            )
+            print(f"✅ 保存宽松F1最优模型到 {model_save_path}（F1: {best_lenient_f1:.4f}）")
+    
+    # 训练完成总结
+    print(f"\n=== 训练完全结束 ===")
+    print(f"最终最佳实体级严格F1: {best_strict_f1:.4f}（在第{best_epoch}轮）")
+    print(f"最终最佳宽松micro-F1: {best_lenient_f1:.4f}")
+    
+    # 加载最佳模型并在测试集上评估
+    print(f"\n加载最佳模型并在测试集上评估...")
+    best_model_path = os.path.join(OUTPUT_DIR, "best_strict_span_ner_model.pt")
+    checkpoint = torch.load(best_model_path)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    
+    # 在测试集上评估
+    test_strict_f1, test_lenient_f1 = test_model(
+        model=model,
+        test_loader=test_loader,
+        test_dataset=test_dataset,
+        device=DEVICE
+    )
+    
+    # 记录测试结果
+    with open(os.path.join(OUTPUT_DIR, "test_results.txt"), "w") as f:
+        f.write(f"测试集评估结果:\n")
+        f.write(f"实体级严格F1: {test_strict_f1:.4f}\n")
+        f.write(f"宽松micro-F1: {test_lenient_f1:.4f}\n")
+        f.write(f"最佳模型路径: {best_model_path}\n")
+        f.write(f"最佳模型训练轮数: {checkpoint['epoch']}\n")
+    
+    print(f"\n测试结果已保存到 {os.path.join(OUTPUT_DIR, 'test_results.txt')}")
+    
+    # 在测试集上进行预测并保存详细结果
+    print(f"\n在测试集上进行预测并保存详细结果...")
+    json_file, csv_file = predict_and_save_results(
+        model=model,
+        test_loader=test_loader,
+        test_dataset=test_dataset,
+        tokenizer=tokenizer,
+        device=DEVICE
+    )
+    
+    print(f"NER模型训练完成！")
